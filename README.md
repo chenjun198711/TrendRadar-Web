@@ -15,6 +15,8 @@
 
 ![用户管理](docs/images/user-management.png)
 
+<img width="1910" height="873" alt="f7b999febf15261b88ed5701e7a0ae86" src="https://github.com/user-attachments/assets/e8829b85-ab8a-4d9c-90ec-31758c58eb83" />
+
 > 截图中的 `editor` 为演示账号，实际部署只有首次生成的 `admin`。
 
 ## 在线演示
