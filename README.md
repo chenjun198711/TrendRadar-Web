@@ -407,6 +407,7 @@ python -m unittest tests.test_web_admin tests.test_web_users -v
 - 上游项目：https://github.com/sansan0/TrendRadar
 - 上游文档：https://trendradar.sandev.cc/
 - 本仓库新增内容：`web_admin/`、多用户账号体系、登录页与用户管理界面、部署脚本与相关测试
+- 合规与版权检查清单：[docs/COMPLIANCE.md](docs/COMPLIANCE.md)
 
 再分发本项目或其修改版时，请保留 LICENSE、注明来源并同样以 GPLv3 开源。
 

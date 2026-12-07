@@ -188,6 +188,16 @@ code { font-family: var(--mono); font-size: 12px; background: #f1f5f9; padding: 
   flex: 0 0 auto;
 }
 .login-ad-text { letter-spacing: 0.01em; }
+.site-footer {
+  margin-top: 2px;
+  text-align: center;
+  font-size: 11.5px;
+  line-height: 1.7;
+  color: #64748b;
+}
+.site-footer a { color: #7dd3fc; }
+.site-footer a:hover { color: #bae6fd; }
+.site-footer strong { color: #94a3b8; font-weight: 600; }
 
 /* ---------- 布局 ---------- */
 .layout { display: flex; min-height: 100%; }
@@ -216,6 +226,7 @@ code { font-family: var(--mono); font-size: 12px; background: #f1f5f9; padding: 
 .conn-state { display: flex; align-items: center; gap: 8px; font-size: 12px; color: #94a3b8; margin-bottom: 6px; }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: #22c55e; box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.14); }
 .dot.off { background: #ef4444; box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.14); }
+.non-official { font-size: 10.5px; color: #64748b; margin-bottom: 4px; }
 .version { font-size: 11px; color: #64748b; margin-bottom: 10px; }
 
 .main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
