@@ -59,6 +59,25 @@ def html_escape(text: str) -> str:
     )
 
 
+_SAFE_URL_SCHEMES = ("http://", "https://")
+
+
+def safe_url(url) -> str:
+    """只放行 http(s) 链接，过滤 javascript:/data: 等可执行协议。
+
+    报告中的链接来自第三方（热榜、RSS），在写入 href 之前必须过滤协议，
+    否则 ``javascript:`` 链接点击后会在报告页面内执行脚本。
+    """
+    if not isinstance(url, str):
+        return ""
+    value = url.strip()
+    # 去掉浏览器会忽略的控制字符/空白，防止 "java\tscript:" 之类的绕过
+    compact = "".join(ch for ch in value if ch > " ").lower()
+    if compact.startswith(_SAFE_URL_SCHEMES):
+        return value
+    return ""
+
+
 def calculate_rank_trend(rank_timeline=None, ranks=None):
     """根据排名时间线或排名列表计算趋势方向
 

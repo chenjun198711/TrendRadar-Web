@@ -36,7 +36,11 @@ echo "[4/6] 创建运行用户并设置权限"
 if ! id trendradar >/dev/null 2>&1; then
   useradd --system --home-dir "$APP_DIR" --shell /usr/sbin/nologin trendradar
 fi
-chown -R trendradar:trendradar "$APP_DIR"
+mkdir -p "$APP_DIR/config" "$APP_DIR/data" "$APP_DIR/output"
+chown -R root:trendradar "$APP_DIR"
+chmod -R u=rwX,go=rX "$APP_DIR"
+chown -R trendradar:trendradar "$APP_DIR/config" "$APP_DIR/data" "$APP_DIR/output"
+chmod 750 "$APP_DIR/data"
 chmod 755 /opt/uv-python
 
 echo "[5/6] 初始化管理员密码"
@@ -45,7 +49,7 @@ if [ -z "$ADMIN_PASSWORD" ]; then
   ADMIN_PASSWORD="$(openssl rand -hex 12)"
   GENERATED=1
 fi
-runuser -u trendradar -- "$APP_DIR/.venv/bin/python" -m web_admin --set-password "$ADMIN_PASSWORD"
+ADMIN_PASSWORD="$ADMIN_PASSWORD" runuser -u trendradar -- "$APP_DIR/.venv/bin/python" -m web_admin --set-password-env
 if [ "${GENERATED:-0}" = "1" ]; then
   echo "已生成管理员密码：$ADMIN_PASSWORD"
   echo "请登录后立即修改。"
@@ -64,6 +68,7 @@ User=trendradar
 Group=trendradar
 WorkingDirectory=${APP_DIR}
 Environment=PYTHONUNBUFFERED=1
+Environment=TRENDRADAR_SUPERVISED=1
 Environment=CONFIG_PATH=${APP_DIR}/config/config.yaml
 Environment=TZ=Asia/Shanghai
 ExecStart=${APP_DIR}/.venv/bin/python -m web_admin --settings-tls --host 0.0.0.0 --port ${PORT} --http-port ${PORT} --https-port 443
@@ -74,7 +79,8 @@ CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true
-ReadWritePaths=${APP_DIR}
+ProtectSystem=strict
+ReadWritePaths=${APP_DIR}/config ${APP_DIR}/data ${APP_DIR}/output
 
 [Install]
 WantedBy=multi-user.target

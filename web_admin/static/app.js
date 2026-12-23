@@ -4,6 +4,8 @@
 
   const state = {
     csrf: "",
+    username: "",
+    role: "admin",
     values: null,
     hints: {},
     schema: null,
@@ -34,9 +36,9 @@
     { group: "运维" },
     { id: "run", label: "运行与日志", icon: "▶", title: "运行与日志", desc: "立即运行、测试通知、体检与实时日志。" },
     { id: "reports", label: "报告", icon: "▦", title: "历史报告", desc: "运行生成的 HTML 报告。" },
-    { id: "files", label: "文件编辑", icon: "✎", title: "配置文件编辑", desc: "关键词规则、时间线、提示词与原始 YAML。" },
+    { id: "files", label: "文件编辑", icon: "✎", title: "配置文件编辑", desc: "关键词规则、时间线、提示词与原始 YAML。", adminOnly: true },
     { group: "系统" },
-    { id: "users", label: "用户管理", icon: "☷", title: "用户管理", desc: "查看账号、新增用户与重置密码。" },
+    { id: "users", label: "用户管理", icon: "☷", title: "用户管理", desc: "查看账号、新增用户、角色分配与重置密码。", adminOnly: true },
     { id: "settings", label: "系统设置", icon: "⚒", title: "系统设置", desc: "定时计划、访问控制与账号密码。" },
   ];
 
@@ -119,6 +121,8 @@
     try {
       const result = await api("/api/login", { method: "POST", body: { username: username, password: passInput.value } });
       state.csrf = result.csrf;
+      state.username = result.username || username;
+      state.role = result.role || "admin";
       passInput.value = "";
       await loadAll();
       showApp();
@@ -181,7 +185,9 @@
   function renderNav() {
     const nav = $("#nav");
     nav.innerHTML = "";
+    const isViewer = state.role === "viewer";
     NAV.forEach((item) => {
+      if (item.adminOnly && isViewer) return;
       if (item.group) {
         const label = document.createElement("div");
         label.className = "nav-group-label";
@@ -257,7 +263,7 @@
     const summary = data.summary || {};
     const status = data.status || {};
     const last = status.last_run;
-    $("#page-actions").innerHTML = pageAction("刷新", "refresh-overview") + pageAction("立即运行", "run-kind", 'data-kind="run"', true);
+    $("#page-actions").innerHTML = pageAction("刷新", "refresh-overview") + (state.role === "viewer" ? '<span class="badge warn">只读模式</span>' : pageAction("立即运行", "run-kind", 'data-kind="run"', true));
 
     const stats = [
       { k: "运行状态", html: '<span class="status-badge-slot">' + statusBadge(status) + "</span>" },
@@ -341,11 +347,16 @@
     }
     group.fields.forEach((field) => { html += fieldHtml(field); });
     html += "</div>";
-    html += '<div class="save-bar"><span class="small muted">保存后下一次运行生效；调度与运行参数在「系统设置」中即时生效。</span><span class="quick-actions">' + pageAction("重置", "reload-view") + pageAction("保存配置", "save-config", "", true) + "</span></div>";
+    const isViewer = state.role === "viewer";
+    if (!isViewer) {
+      html += '<div class="save-bar"><span class="small muted">保存后下一次运行生效；调度与运行参数在「系统设置」中即时生效。</span><span class="quick-actions">' + pageAction("重置", "reload-view") + pageAction("保存配置", "save-config", "", true) + "</span></div>";
+    }
     $("#content").innerHTML = html;
-    const actions = id === "notification"
-      ? pageAction("发送测试通知", "run-kind", 'data-kind="test-notification"') + pageAction("保存配置", "save-config", "", true)
-      : pageAction("保存配置", "save-config", "", true);
+    const actions = isViewer
+      ? '<span class="badge warn">只读模式</span>'
+      : (id === "notification"
+        ? pageAction("发送测试通知", "run-kind", 'data-kind="test-notification"') + pageAction("保存配置", "save-config", "", true)
+        : pageAction("保存配置", "save-config", "", true));
     $("#page-actions").innerHTML = actions;
     bindContent();
   }
@@ -634,6 +645,7 @@
     if (action === "check-https") { checkHttps(button); return; }
     if (action === "change-password") { changePassword(button); return; }
     if (action === "create-user") { createUser(button); return; }
+    if (action === "toggle-role") { toggleUserRole(button); return; }
     if (action === "reset-user") { resetUser(button); return; }
     if (action === "delete-user") { deleteUser(button); return; }
     if (action === "view-log") { viewLog(button.dataset.name); return; }
@@ -654,7 +666,13 @@
     state.busy = true;
     if (button) { button.disabled = true; button.textContent = "保存中..."; }
     try {
-      await api("/api/config", { method: "PUT", body: { values: state.values } });
+      await api("/api/config", {
+        method: "PUT",
+        body: {
+          values: state.values,
+          base_version: (state.configMeta && state.configMeta.version) || "",
+        },
+      });
       state.errors = {};
       await reloadConfig();
       toast("配置已保存", "ok");
@@ -674,7 +692,7 @@
   /* ---------------- 关键词 ---------------- */
 
   async function renderKeywords() {
-    $("#page-actions").innerHTML = pageAction("保存关键词", "save-keywords", "", true);
+    $("#page-actions").innerHTML = state.role === "viewer" ? '<span class="badge warn">只读模式</span>' : pageAction("保存关键词", "save-keywords", "", true);
     try {
       const result = await api("/api/keywords");
       state.keywords = result.data;
@@ -713,12 +731,14 @@
       html += "</div></div>";
     });
 
-    html += '<div class="card"><div class="quick-actions">' + pageAction("+ 添加词组", "kw-add-group") + "</div></div>";
-    const warningText = data.warnings && data.warnings.length ? data.warnings.join("；") : "每组之间会自动用空行分隔。";
-    html += '<div class="save-bar"><span class="small muted">' + esc(warningText) + '</span><span class="quick-actions">' + pageAction("重新加载", "reload-view") + pageAction("保存关键词", "save-keywords", "", true) + "</span></div>";
+    if (state.role !== "viewer") {
+      html += '<div class="card"><div class="quick-actions">' + pageAction("+ 添加词组", "kw-add-group") + "</div></div>";
+      const warningText = data.warnings && data.warnings.length ? data.warnings.join("；") : "每组之间会自动用空行分隔。";
+      html += '<div class="save-bar"><span class="small muted">' + esc(warningText) + '</span><span class="quick-actions">' + pageAction("重新加载", "reload-view") + pageAction("保存关键词", "save-keywords", "", true) + "</span></div>";
+    }
     $("#content").innerHTML = html;
     bindContent();
-    $("#page-actions").innerHTML = pageAction("保存关键词", "save-keywords", "", true);
+    $("#page-actions").innerHTML = state.role === "viewer" ? '<span class="badge warn">只读模式</span>' : pageAction("保存关键词", "save-keywords", "", true);
   }
 
   async function saveKeywords(button) {
@@ -752,10 +772,13 @@
 
   function renderRun() {
     const status = state.status || {};
-    $("#page-actions").innerHTML = pageAction("立即运行", "run-kind", 'data-kind="run"', true) + pageAction("刷新", "refresh-logs");
+    const isViewer = state.role === "viewer";
+    $("#page-actions").innerHTML = (isViewer ? '<span class="badge warn">只读模式</span>' : pageAction("立即运行", "run-kind", 'data-kind="run"', true)) + pageAction("刷新", "refresh-logs");
     const last = status.last_run;
     let html = '<div class="card"><div class="card-head"><h2>运行控制</h2>' + statusBadge(status) + '</div><div class="sub">执行 <code>python -m trendradar</code>，输出写入 data/logs。</div>';
-    html += '<div class="quick-actions">' + pageAction("采集 / 分析 / 推送", "run-kind", 'data-kind="run"', true) + pageAction("测试通知", "run-kind", 'data-kind="test-notification"') + pageAction("配置体检", "run-kind", 'data-kind="doctor"') + pageAction("停止当前任务", "stop-run") + "</div>";
+    if (!isViewer) {
+      html += '<div class="quick-actions">' + pageAction("采集 / 分析 / 推送", "run-kind", 'data-kind="run"', true) + pageAction("测试通知", "run-kind", 'data-kind="test-notification"') + pageAction("配置体检", "run-kind", 'data-kind="doctor"') + pageAction("停止当前任务", "stop-run") + "</div>";
+    }
     html += '<dl class="kv" style="margin-top:16px">';
     html += "<dt>当前状态</dt><dd>" + (status.running ? "运行中（" + esc(status.kind || "") + "，已 " + esc(status.elapsed || 0) + " 秒）" : "空闲") + "</dd>";
     html += "<dt>上次运行</dt><dd>" + (last ? esc(last.started_at || "-") + " → " + esc(last.finished_at || "进行中") + (last.ok === true ? ' <span class="badge ok">成功</span>' : last.ok === false ? ' <span class="badge err">失败（退出码 ' + esc(last.exit_code) + '）</span>' : "") : "从未运行") + "</dd>";
@@ -937,8 +960,16 @@
     button.disabled = true;
     button.textContent = "保存中...";
     try {
-      await api("/api/file", { method: "PUT", body: { name: state.file.name, content: editor.value } });
+      const result = await api("/api/file", {
+        method: "PUT",
+        body: {
+          name: state.file.name,
+          content: editor.value,
+          base_version: state.file.version || "",
+        },
+      });
       state.file.content = editor.value;
+      if (result.version) state.file.version = result.version;
       toast("文件已保存", "ok");
       await reloadConfig();
       renderFiles();
@@ -994,20 +1025,29 @@
     const users = state.users.users || [];
     const current = state.users.current || "";
 
-    let html = '<div class="card"><div class="card-head"><h2>新增用户</h2><span class="badge info">权限与管理员一致</span></div>';
-    html += '<div class="sub">新账号可以登录管理台，并拥有与当前账号相同的配置、运行与账号管理权限。</div>';
+    let html = '<div class="card"><div class="card-head"><h2>新增用户</h2><span class="badge info">支持角色权限</span></div>';
+    html += '<div class="sub">管理员拥有全部配置、运行与账号管理权限；只读访客只能查看配置、运行状态与历史报告，不能修改配置或查看明文密钥。</div>';
     html += '<div class="field"><div class="field-row"><div class="field-label-wrap"><div class="field-label">用户名</div><div class="field-help">3 到 32 位，可用字母、数字、下划线、点和短横线，并以字母或数字开头。</div></div><div class="field-input"><input type="text" id="new-username" autocomplete="off" placeholder="例如 ops"></div></div></div>';
+    html += '<div class="field"><div class="field-row"><div class="field-label-wrap"><div class="field-label">角色</div><div class="field-help">只读角色适合演示或日常查看，无法触发修改操作。</div></div><div class="field-input"><select id="new-user-role"><option value="admin">管理员（全部权限）</option><option value="viewer">只读访客（仅查看）</option></select></div></div></div>';
     html += '<div class="field"><div class="field-row"><div class="field-label-wrap"><div class="field-label">密码</div><div class="field-help">至少 10 位，建议包含大小写字母、数字和符号。</div></div><div class="field-input"><input type="password" id="new-user-password" autocomplete="new-password"></div></div></div>';
     html += '<div class="field"><div class="field-row"><div class="field-label-wrap"><div class="field-label">确认密码</div></div><div class="field-input"><input type="password" id="new-user-password2" autocomplete="new-password"></div></div></div>';
     html += '<div class="save-bar"><span class="small muted">创建后请通过安全渠道把账号和密码交给使用者。</span><button class="btn btn-primary" data-action="create-user">创建用户</button></div>';
     html += "</div>";
 
     html += '<div class="card"><div class="card-head"><h2>账号列表</h2><span class="badge">共 ' + users.length + " 个</span></div>";
-    html += '<div class="table-wrap"><table><thead><tr><th>用户名</th><th>创建时间</th><th>最近更新</th><th></th></tr></thead><tbody>';
+    html += '<div class="table-wrap"><table><thead><tr><th>用户名</th><th>角色</th><th>创建时间</th><th>最近更新</th><th></th></tr></thead><tbody>';
     users.forEach((user) => {
       const isSelf = String(user.username).toLowerCase() === String(current).toLowerCase();
-      html += "<tr><td>" + esc(user.username) + (isSelf ? ' <span class="badge info">当前账号</span>' : "") + "</td><td>" + esc(user.created_at || "-") + "</td><td>" + esc(user.updated_at || "-") + "</td>";
-      html += '<td><div class="object-actions"><button class="btn btn-small" data-action="reset-user" data-name="' + esc(user.username) + '">重置密码</button>';
+      const role = user.role === "viewer" ? "viewer" : "admin";
+      const roleBadge = role === "viewer" ? '<span class="badge warn">只读</span>' : '<span class="badge ok">管理员</span>';
+      const nextRole = role === "viewer" ? "admin" : "viewer";
+      const nextLabel = role === "viewer" ? "设为管理员" : "设为只读";
+      html += "<tr><td>" + esc(user.username) + (isSelf ? ' <span class="badge info">当前账号</span>' : "") + "</td><td>" + roleBadge + "</td><td>" + esc(user.created_at || "-") + "</td><td>" + esc(user.updated_at || "-") + "</td>";
+      html += '<td><div class="object-actions">';
+      if (!isSelf) {
+        html += '<button class="btn btn-small" data-action="toggle-role" data-name="' + esc(user.username) + '" data-role="' + nextRole + '">' + nextLabel + "</button>";
+      }
+      html += '<button class="btn btn-small" data-action="reset-user" data-name="' + esc(user.username) + '">重置密码</button>';
       html += isSelf ? "" : '<button class="btn btn-small btn-danger" data-action="delete-user" data-name="' + esc(user.username) + '">删除</button>';
       html += "</div></td></tr>";
     });
@@ -1018,6 +1058,7 @@
 
   async function createUser(button) {
     const username = $("#new-username").value.trim();
+    const role = ($("#new-user-role") && $("#new-user-role").value) || "admin";
     const password = $("#new-user-password").value;
     const confirm = $("#new-user-password2").value;
     if (!username) { toast("请输入用户名", "err"); return; }
@@ -1025,7 +1066,7 @@
     button.disabled = true;
     button.textContent = "创建中...";
     try {
-      const result = await api("/api/users", { method: "POST", body: { username: username, password: password } });
+      const result = await api("/api/users", { method: "POST", body: { username: username, password: password, role: role } });
       state.users = { users: result.data.users, current: state.users ? state.users.current : username };
       toast(result.message || "用户已创建", "ok");
       renderUsers();
@@ -1034,6 +1075,22 @@
     } finally {
       button.disabled = false;
       button.textContent = "创建用户";
+    }
+  }
+
+  async function toggleUserRole(button) {
+    const name = button.dataset.name;
+    const role = button.dataset.role;
+    button.disabled = true;
+    try {
+      const result = await api("/api/users/role", { method: "POST", body: { username: name, role: role } });
+      state.users = { users: result.data.users, current: state.users.current };
+      toast(result.message || "角色已更新", "ok");
+      renderUsers();
+    } catch (err) {
+      toast(err.message, "err");
+    } finally {
+      button.disabled = false;
     }
   }
 
@@ -1076,12 +1133,14 @@
     const security = (state.overview && state.overview.security) || {};
     const https = state.https || {};
     const allow = (settings.allow_ips || []).join(", ");
-    $("#page-actions").innerHTML = pageAction("保存设置", "save-settings", "", true);
+    const retentionDays = settings.log_retention_days != null ? settings.log_retention_days : 30;
+    $("#page-actions").innerHTML = state.role === "viewer" ? '<span class="badge warn">只读模式</span>' : pageAction("保存设置", "save-settings", "", true);
 
-    let html = '<div class="card"><div class="card-head"><h2>定时计划</h2><span class="badge ' + (settings.cron_valid === false ? "err" : "ok") + '">' + esc(settings.cron_desc || "") + "</span></div><div class=\"sub\">内置调度器每 20 秒检查一次，保存后立即生效，无需重启。</div>";
+    let html = '<div class="card"><div class="card-head"><h2>定时计划</h2><span class="badge ' + (settings.cron_valid === false ? "err" : "ok") + '">' + esc(settings.cron_desc || "") + "</span></div><div class=\"sub\">内置调度器每 20 秒检查一次（按配置的 app.timezone 时区计算），保存后立即生效，无需重启。</div>";
     html += '<div class="field"><div class="field-row"><div class="field-label-wrap"><div class="field-label">cron 表达式</div><div class="field-help">5 段格式：分 时 日 月 周。例如 <code>*/30 * * * *</code> 每 30 分钟，<code>0 9 * * *</code> 每天 9 点。</div></div><div class="field-input"><input type="text" id="set-cron" value="' + esc(settings.cron || "") + '" placeholder="*/30 * * * *">' + (settings.cron_error ? '<div class="field-error">' + esc(settings.cron_error) + "</div>" : "") + "</div></div></div>";
     html += '<div class="field"><div class="field-row"><div class="field-label-wrap"><div class="field-label">运行模式</div><div class="field-help">关闭计划后仍可从概览或运行页手动执行。</div></div><div class="field-input"><select id="set-run-mode"><option value="cron"' + (settings.run_mode === "cron" ? " selected" : "") + '>按 cron 自动运行</option><option value="off"' + (settings.run_mode !== "cron" ? " selected" : "") + ">仅手动运行</option></select></div></div></div>";
     html += '<div class="field"><div class="field-row"><div class="field-label-wrap"><div class="field-label">启动时立即运行一次</div><div class="field-help">服务启动后触发一次采集；频繁重启时可能重复执行。</div></div><div class="field-input"><label class="switch"><input type="checkbox" id="set-immediate"' + (settings.immediate_run ? " checked" : "") + "><span></span></label></div></div></div>";
+    html += '<div class="field"><div class="field-row"><div class="field-label-wrap"><div class="field-label">运行日志保留天数</div><div class="field-help">自动清理超过该天数的 <code>data/logs/*.log</code>；填 0 表示永久保留。</div></div><div class="field-input"><input type="number" min="0" max="3650" id="set-log-retention" value="' + esc(retentionDays) + '"></div></div></div>';
     html += '<div class="field"><div class="field-row"><div class="field-label-wrap"><div class="field-label">下次执行</div><div class="field-help">按当前表达式推算。</div></div><div class="field-input mono">' + esc(settings.next_run || "未安排") + "</div></div></div>";
     html += "</div>";
 
@@ -1109,10 +1168,12 @@
     html += "<dt>有效期</dt><dd>" + esc(cert && cert.not_after ? cert.not_after + (cert.days_left != null ? "（剩余 " + cert.days_left + " 天）" : "") : "未检测到证书") + "</dd>";
     html += '<dt>覆盖域名</dt><dd class="mono">' + esc(cert && cert.sans && cert.sans.length ? cert.sans.join(", ") : "-") + "</dd>";
     html += "</dl></div></div></div>";
-    html += '<div class="save-bar"><span class="small muted">应用后会重启服务并断开当前页面，约 5 秒后用 https 域名重新登录。</span><span class="quick-actions">' + pageAction("检测证书", "check-https") + pageAction("保存并应用", "save-https", "", true) + "</span></div>";
+    if (state.role !== "viewer") {
+      html += '<div class="save-bar"><span class="small muted">应用后会重启服务并断开当前页面，约 5 秒后用 https 域名重新登录。</span><span class="quick-actions">' + pageAction("检测证书", "check-https") + pageAction("保存并应用", "save-https", "", true) + "</span></div>";
+    }
     html += "</div>";
 
-    html += '<div class="card"><div class="card-head"><h2>当前账号密码</h2></div><div class="sub">修改的是当前登录账号的密码；修改后当前会话仍然有效，下次登录使用新密码。其他账号可在「用户管理」中重置。</div>';
+    html += '<div class="card"><div class="card-head"><h2>当前账号密码</h2></div><div class="sub">修改的是当前登录账号的密码；修改后当前浏览器保持登录，其他设备上的会话将自动失效。其他账号可在「用户管理」中重置。</div>';
     html += '<div class="field"><div class="field-row"><div class="field-label-wrap"><div class="field-label">原密码</div></div><div class="field-input"><input type="password" id="old-password" autocomplete="current-password"></div></div></div>';
     html += '<div class="field"><div class="field-row"><div class="field-label-wrap"><div class="field-label">新密码</div><div class="field-help">至少 10 位，建议包含大小写字母、数字和符号。</div></div><div class="field-input"><input type="password" id="new-password" autocomplete="new-password"></div></div></div>';
     html += '<div class="save-bar"><span></span><button class="btn btn-primary" data-action="change-password">更新密码</button></div>';
@@ -1126,12 +1187,23 @@
     const cron = $("#set-cron").value.trim();
     const runMode = $("#set-run-mode").value;
     const immediate = $("#set-immediate").checked;
+    const retentionRaw = $("#set-log-retention") ? $("#set-log-retention").value.trim() : "30";
+    const logRetentionDays = retentionRaw === "" ? 0 : Number(retentionRaw);
     const allowRaw = $("#set-allow-ips").value.trim();
     const allow = allowRaw ? allowRaw.split(/[,，]/).map((item) => item.trim()).filter(Boolean) : [];
     button.disabled = true;
     button.textContent = "保存中...";
     try {
-      await api("/api/settings", { method: "PUT", body: { cron: cron, run_mode: runMode, immediate_run: immediate, allow_ips: allow } });
+      await api("/api/settings", {
+        method: "PUT",
+        body: {
+          cron: cron,
+          run_mode: runMode,
+          immediate_run: immediate,
+          log_retention_days: logRetentionDays,
+          allow_ips: allow,
+        },
+      });
       await reloadConfig();
       state.settings = (state.overview && state.overview.settings) || state.settings;
       const result = await api("/api/settings");
@@ -1164,7 +1236,11 @@
           apply: true,
         },
       });
-      toast(result.restart_scheduled ? "配置已保存，服务将在几秒后重启" : "配置已保存", "ok");
+      if (result.warning) {
+        toast(result.warning, "warn");
+      } else {
+        toast(result.restart_scheduled ? "配置已保存，服务将在几秒后重启" : "配置已保存", "ok");
+      }
       if (result.restart_scheduled) {
         setTimeout(() => window.location.reload(), 7000);
       }
@@ -1202,10 +1278,11 @@
     const newPassword = $("#new-password").value;
     button.disabled = true;
     try {
-      await api("/api/password", { method: "POST", body: { old_password: oldPassword, new_password: newPassword } });
+      const result = await api("/api/password", { method: "POST", body: { old_password: oldPassword, new_password: newPassword } });
+      if (result.csrf) state.csrf = result.csrf;
       $("#old-password").value = "";
       $("#new-password").value = "";
-      toast("密码已更新", "ok");
+      toast(result.message || "密码已更新", "ok");
     } catch (err) {
       toast(err.message, "err");
     } finally {
@@ -1219,6 +1296,8 @@
     try {
       const session = await api("/api/session");
       state.csrf = session.csrf;
+      state.username = session.username || "";
+      state.role = session.role || "admin";
       $("#app-version").textContent = "v" + (session.version || "");
       await loadAll();
       showApp();

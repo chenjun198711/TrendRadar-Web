@@ -7,8 +7,9 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
-from typing import Dict, List, Set, Tuple
+from datetime import date, datetime, timedelta
+from functools import lru_cache
+from typing import Dict, FrozenSet, List, Set, Tuple
 
 FIELD_RANGES = (
     ("minute", 0, 59),
@@ -81,16 +82,23 @@ def _parse_field(expr: str, lo: int, hi: int, *, weekday: bool = False) -> Set[i
 
 
 def parse(expr: str) -> Dict[str, Set[int]]:
-    """解析 cron 表达式为各字段的取值集合。"""
+    """解析 cron 表达式为各字段的取值集合（结果按表达式缓存）。"""
     if not isinstance(expr, str):
         raise CronError("cron 表达式必须是字符串")
+    return dict(_parse_cached(" ".join(expr.split())))
+
+
+@lru_cache(maxsize=64)
+def _parse_cached(expr: str) -> Tuple[Tuple[str, FrozenSet[int]], ...]:
     parts = expr.split()
     if len(parts) != 5:
         raise CronError("cron 表达式必须包含 5 段：分 时 日 月 周")
-    parsed: Dict[str, Set[int]] = {}
+    parsed: List[Tuple[str, FrozenSet[int]]] = []
     for (name, lo, hi), part in zip(FIELD_RANGES, parts):
-        parsed[name] = _parse_field(part, lo, hi, weekday=(name == "weekday"))
-    return parsed
+        parsed.append(
+            (name, frozenset(_parse_field(part, lo, hi, weekday=(name == "weekday"))))
+        )
+    return tuple(parsed)
 
 
 def validate(expr: str) -> Tuple[bool, str]:
@@ -107,35 +115,53 @@ def _weekday_cron(dt: datetime) -> int:
     return (dt.weekday() + 1) % 7
 
 
-def matches(dt: datetime, parsed: Dict[str, Set[int]]) -> bool:
-    """判断给定时间（精确到分钟）是否命中表达式。"""
-    if dt.minute not in parsed["minute"] or dt.hour not in parsed["hour"]:
+def _day_matches(day: date, parsed: Dict[str, Set[int]]) -> bool:
+    if day.month not in parsed["month"]:
         return False
-    if dt.month not in parsed["month"]:
-        return False
-
     dom_restricted = len(parsed["day"]) != 31
     dow_restricted = len(parsed["weekday"]) != 7
-    dom_ok = dt.day in parsed["day"]
-    dow_ok = _weekday_cron(dt) in parsed["weekday"]
-
+    dom_ok = day.day in parsed["day"]
+    dow_ok = _weekday_cron(day) in parsed["weekday"]
     if dom_restricted and dow_restricted:
         # cron 标准：两者都受限时满足其一即可
         return dom_ok or dow_ok
     return dom_ok and dow_ok
 
 
+def matches(dt: datetime, parsed: Dict[str, Set[int]]) -> bool:
+    """判断给定时间（精确到分钟）是否命中表达式。"""
+    if dt.minute not in parsed["minute"] or dt.hour not in parsed["hour"]:
+        return False
+    return _day_matches(dt.date(), parsed)
+
+
 def next_run(
     expr: str, after: datetime | None = None, *, limit_days: int = 366
 ) -> datetime | None:
-    """计算 after 之后（不含当前分钟）的下一次触发时间。"""
+    """计算 after 之后（不含当前分钟）的下一次触发时间。
+
+    按「天 → 小时 → 分钟」逐级跳过不匹配的区间，最多检查 limit_days+1 天；
+    相比逐分钟枚举（最坏 52 万次），永不匹配的表达式也能在毫秒级返回。
+    """
     parsed = parse(expr)
-    current = (after or datetime.now()).replace(second=0, microsecond=0)
-    current += timedelta(minutes=1)
-    for _ in range(limit_days * 24 * 60):
-        if matches(current, parsed):
-            return current
-        current += timedelta(minutes=1)
+    start = (after or datetime.now()).replace(second=0, microsecond=0)
+    start += timedelta(minutes=1)
+    hours = sorted(parsed["hour"])
+    minutes = sorted(parsed["minute"])
+    day = start.date()
+    for offset in range(limit_days + 1):
+        current_day = day + timedelta(days=offset)
+        if not _day_matches(current_day, parsed):
+            continue
+        for hour in hours:
+            if offset == 0 and hour < start.hour:
+                continue
+            for minute in minutes:
+                if offset == 0 and hour == start.hour and minute < start.minute:
+                    continue
+                return datetime(
+                    current_day.year, current_day.month, current_day.day, hour, minute
+                )
     return None
 
 

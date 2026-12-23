@@ -8,7 +8,7 @@ HTML 报告渲染模块
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Callable
 
-from trendradar.report.helpers import html_escape, calculate_rank_trend
+from trendradar.report.helpers import html_escape, calculate_rank_trend, safe_url
 from trendradar.utils.time import convert_time_for_display
 from trendradar.ai.formatter import render_ai_analysis_html_rich
 
@@ -1691,7 +1691,7 @@ def render_html_content(
                 link_url = title_data.get("mobile_url") or title_data.get("url", "")
 
                 if link_url:
-                    escaped_url = html_escape(link_url)
+                    escaped_url = html_escape(safe_url(link_url))
                     stats_html += f'<a href="{escaped_url}" target="_blank" class="news-link">{escaped_title}</a>'
                 else:
                     stats_html += escaped_title
@@ -1758,7 +1758,7 @@ def render_html_content(
                 link_url = title_data.get("mobile_url") or title_data.get("url", "")
 
                 if link_url:
-                    escaped_url = html_escape(link_url)
+                    escaped_url = html_escape(safe_url(link_url))
                     new_titles_html += f'<a href="{escaped_url}" target="_blank" class="news-link">{escaped_title}</a>'
                 else:
                     new_titles_html += escaped_title
@@ -1859,7 +1859,7 @@ def render_html_content(
 
                 escaped_title = html_escape(item_title)
                 if url:
-                    escaped_url = html_escape(url)
+                    escaped_url = html_escape(safe_url(url))
                     rss_html += f'<a href="{escaped_url}" target="_blank" class="rss-link">{escaped_title}</a>'
                 else:
                     rss_html += escaped_title
@@ -2048,7 +2048,7 @@ def render_html_content(
                 # 标题和链接（复用 news-link 样式）
                 escaped_title = html_escape(title)
                 if url:
-                    escaped_url = html_escape(url)
+                    escaped_url = html_escape(safe_url(url))
                     standalone_html += f'<a href="{escaped_url}" target="_blank" class="news-link">{escaped_title}</a>'
                 else:
                     standalone_html += escaped_title
@@ -2112,7 +2112,7 @@ def render_html_content(
 
                 escaped_title = html_escape(title)
                 if url:
-                    escaped_url = html_escape(url)
+                    escaped_url = html_escape(safe_url(url))
                     standalone_html += f'<a href="{escaped_url}" target="_blank" class="news-link">{escaped_title}</a>'
                 else:
                     standalone_html += escaped_title

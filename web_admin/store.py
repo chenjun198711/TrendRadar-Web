@@ -8,15 +8,17 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import re
 import shutil
 import tempfile
+import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 import yaml
@@ -25,6 +27,18 @@ try:  # Python 3.9+
     from zoneinfo import ZoneInfo
 except Exception:  # pragma: no cover
     ZoneInfo = None  # type: ignore
+
+try:  # 保留注释的 round-trip YAML；缺失时回退到 PyYAML
+    from ruamel.yaml import YAML as _RuamelYAML
+    from ruamel.yaml.comments import CommentedMap as _CommentedMap
+except Exception:  # pragma: no cover
+    _RuamelYAML = None  # type: ignore
+    _CommentedMap = None  # type: ignore
+
+# 管理台是多线程 HTTP 服务，写文件时用进程内锁串行化「读-改-写」
+CONFIG_LOCK = threading.RLock()
+_SETTINGS_LOCK = threading.RLock()
+_STATE_LOCK = threading.RLock()
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_DIR = PROJECT_ROOT / "config"
@@ -1145,6 +1159,45 @@ def read_config() -> Dict[str, Any]:
     return data
 
 
+def _rt_yaml():
+    rt = _RuamelYAML(typ="rt")
+    rt.preserve_quotes = True
+    rt.width = 4096
+    rt.indent(mapping=2, sequence=4, offset=2)
+    return rt
+
+
+def read_config_roundtrip() -> Dict[str, Any]:
+    """读取用于保存的配置；安装了 ruamel.yaml 时保留注释和格式。"""
+    if _RuamelYAML is None:
+        return read_config()
+    if not CONFIG_FILE.exists():
+        raise FileNotFoundError(f"配置文件不存在: {CONFIG_FILE}")
+    try:
+        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+            data = _rt_yaml().load(f)
+    except Exception:
+        # ruamel 解析失败时不阻塞保存，退回普通模式
+        return read_config()
+    if data is None:
+        data = _CommentedMap()
+    if not isinstance(data, dict):
+        raise ValueError("config.yaml 顶层必须是映射（键值对）")
+    return data
+
+
+def config_version() -> str:
+    """配置文件内容指纹，用于检测多人同时编辑时的覆盖冲突。"""
+    return file_version(CONFIG_FILE)
+
+
+def file_version(path: Path) -> str:
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()[:16]
+    except OSError:
+        return ""
+
+
 def yaml_text(data: Any) -> str:
     return yaml.safe_dump(
         data,
@@ -1157,6 +1210,15 @@ def yaml_text(data: Any) -> str:
 
 def write_config(data: Dict[str, Any]) -> Optional[str]:
     backup = _backup(CONFIG_FILE, "config.yaml")
+    if _RuamelYAML is not None and _CommentedMap is not None and isinstance(
+        data, _CommentedMap
+    ):
+        import io
+
+        buffer = io.StringIO()
+        _rt_yaml().dump(data, buffer)
+        _atomic_write(CONFIG_FILE, buffer.getvalue())
+        return backup
     header = (
         "# TrendRadar 配置文件\n"
         f"# 由管理台于 {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} 保存\n"
@@ -1338,13 +1400,10 @@ def _validate_cross(data: Dict[str, Any]) -> Dict[str, str]:
     """对合并后的完整配置做跨字段校验。"""
     errors: Dict[str, str] = {}
     timezone = str(deep_get(data, "app.timezone", "") or "").strip()
-    if timezone and ZoneInfo is not None:
-        try:
-            ZoneInfo(timezone)
-        except Exception:
-            errors["app.timezone"] = (
-                "时区名称无效，请使用 IANA 名称，例如 Asia/Shanghai"
-            )
+    if timezone and _load_timezone(timezone) is None:
+        errors["app.timezone"] = (
+            "时区名称无效，请使用 IANA 名称，例如 Asia/Shanghai"
+        )
 
     weights = [
         float(deep_get(data, "advanced.weight.rank", 0) or 0),
@@ -1461,10 +1520,15 @@ def apply_values(
                 }
                 merged = []
                 for item in value:
-                    base_item = dict(by_id.get(str(item.get("id", "")), {}))
+                    original = by_id.get(str(item.get("id", "")))
+                    base_item = copy.deepcopy(original) if original else {}
                     base_item.update(item)
                     merged.append(base_item)
                 value = merged
+            # 值未变化时不覆盖原节点，保留其注释、引号风格等格式
+            sentinel = object()
+            if deep_get(data, path, sentinel) == value:
+                continue
             deep_set(data, path, value)
 
     errors.update(_validate_cross(data))
@@ -1865,7 +1929,14 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "https_cert": "data/tls/fullchain.pem",
     "https_key": "data/tls/privkey.pem",
     "https_email": "",
+    "log_retention_days": 30,
 }
+
+LOG_RETENTION_MAX = 3650
+
+
+def _write_json(path: Path, payload: Dict[str, Any]) -> None:
+    _atomic_write(path, json.dumps(payload, ensure_ascii=False, indent=2))
 
 
 def load_settings() -> Dict[str, Any]:
@@ -1881,11 +1952,21 @@ def load_settings() -> Dict[str, Any]:
 
 
 def save_settings(settings: Dict[str, Any]) -> None:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = SETTINGS_FILE.with_suffix(".tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(settings, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, SETTINGS_FILE)
+    with _SETTINGS_LOCK:
+        _write_json(SETTINGS_FILE, settings)
+
+
+def update_settings(mutator: Callable[[Dict[str, Any]], Any]) -> Dict[str, Any]:
+    """在锁内完成「读-改-写」，返回写入后的设置。"""
+    with _SETTINGS_LOCK:
+        settings = load_settings()
+        mutator(settings)
+        _write_json(SETTINGS_FILE, settings)
+        return settings
+
+
+def settings_lock() -> threading.RLock:
+    return _SETTINGS_LOCK
 
 
 def load_state() -> Dict[str, Any]:
@@ -1900,11 +1981,90 @@ def load_state() -> Dict[str, Any]:
 
 
 def save_state(state: Dict[str, Any]) -> None:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = STATE_FILE.with_suffix(".tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(state, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, STATE_FILE)
+    with _STATE_LOCK:
+        _write_json(STATE_FILE, state)
+
+
+def update_state(mutator: Callable[[Dict[str, Any]], Any]) -> Dict[str, Any]:
+    """在锁内完成「读-改-写」，避免运行线程与调度线程互相覆盖。"""
+    with _STATE_LOCK:
+        state = load_state()
+        mutator(state)
+        _write_json(STATE_FILE, state)
+        return state
+
+
+# ---------------------------------------------------------------------------
+# 时区与清理
+# ---------------------------------------------------------------------------
+
+_TZ_CACHE: Dict[str, Any] = {"key": None, "tz": None}
+
+
+def _load_timezone(name: Optional[str]):
+    name = str(name or "").strip()
+    if not name:
+        return None
+    if ZoneInfo is not None:
+        try:
+            return ZoneInfo(name)
+        except Exception:
+            pass
+    try:  # Windows 未安装 tzdata 时回退到 pytz
+        import pytz
+
+        return pytz.timezone(name)
+    except Exception:
+        return None
+
+
+def configured_timezone():
+    """返回 config.yaml 中 app.timezone 对应的时区对象（按文件 mtime 缓存）。"""
+    try:
+        stat = CONFIG_FILE.stat()
+        key = (str(CONFIG_FILE), stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        return None
+    if _TZ_CACHE["key"] != key:
+        name = None
+        try:
+            name = deep_get(read_config(), "app.timezone")
+        except Exception:
+            name = None
+        _TZ_CACHE["key"] = key
+        _TZ_CACHE["tz"] = _load_timezone(name)
+    return _TZ_CACHE["tz"]
+
+
+def now_local() -> datetime:
+    """按配置时区返回当前时间（naive），用于 cron 调度与展示。"""
+    tz = configured_timezone()
+    if tz is None:
+        return datetime.now()
+    return datetime.now(tz).replace(tzinfo=None)
+
+
+def cleanup_logs(days: int, exclude: Optional[Path] = None) -> int:
+    """删除超过保留天数的运行日志，返回删除数量；days<=0 表示不清理。"""
+    try:
+        days = int(days)
+    except (TypeError, ValueError):
+        return 0
+    if days <= 0 or not LOG_DIR.exists():
+        return 0
+    cutoff = time.time() - days * 86400
+    removed = 0
+    keep = exclude.resolve() if exclude else None
+    for path in LOG_DIR.glob("*.log"):
+        try:
+            if keep is not None and path.resolve() == keep:
+                continue
+            if path.stat().st_mtime < cutoff:
+                path.unlink()
+                removed += 1
+        except OSError:
+            continue
+    return removed
 
 
 def project_info() -> Dict[str, Any]:

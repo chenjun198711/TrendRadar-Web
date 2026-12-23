@@ -8,7 +8,7 @@ RSS HTML 报告渲染模块
 from datetime import datetime
 from typing import Dict, List, Optional, Callable
 
-from trendradar.report.helpers import html_escape
+from trendradar.report.helpers import html_escape, safe_url
 
 
 def render_rss_html_content(
@@ -371,7 +371,7 @@ def render_rss_html_content(
                         <div class="rss-title">"""
 
             if url:
-                escaped_url = html_escape(url)
+                escaped_url = html_escape(safe_url(url))
                 html += f'<a href="{escaped_url}" target="_blank" class="rss-link">{escaped_title}</a>'
             else:
                 html += escaped_title

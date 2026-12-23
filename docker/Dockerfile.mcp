@@ -13,6 +13,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # 复制 MCP 服务器代码和 trendradar 模块
 COPY mcp_server/ ./mcp_server/
 COPY trendradar/ ./trendradar/
+COPY web_admin/ ./web_admin/
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --locked --no-dev
 

@@ -81,7 +81,23 @@ class UserStoreTests(unittest.TestCase):
         users = auth.UserStore(self.path)
         users.add("admin", "strong-pass-123")
         record = users.public_list()[0]
-        self.assertEqual(set(record), {"username", "created_at", "updated_at"})
+        self.assertEqual(
+            set(record), {"username", "role", "created_at", "updated_at"}
+        )
+        self.assertEqual(record["role"], auth.ROLE_ADMIN)
+
+    def test_roles_and_last_admin_protection(self):
+        users = auth.UserStore(self.path)
+        users.add("admin", "strong-pass-123", role=auth.ROLE_ADMIN)
+        ok, _ = users.add("demo", "strong-pass-123", role=auth.ROLE_VIEWER)
+        self.assertTrue(ok)
+        self.assertEqual(users.get_role("demo"), auth.ROLE_VIEWER)
+        # 唯一管理员不能降级为只读，也不能在存在只读账号时被删除
+        self.assertFalse(users.set_role("admin", auth.ROLE_VIEWER)[0])
+        self.assertFalse(users.delete("admin")[0])
+        # 提升 demo 为管理员后，原 admin 即可降级
+        self.assertTrue(users.set_role("demo", auth.ROLE_ADMIN)[0])
+        self.assertTrue(users.set_role("admin", auth.ROLE_VIEWER)[0])
 
     def test_ensure_seed_generates_admin_once(self):
         users = auth.UserStore(self.path)

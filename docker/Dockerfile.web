@@ -1,0 +1,38 @@
+FROM python:3.12-slim-bookworm
+
+WORKDIR /app
+
+# 从官方镜像拷贝 uv 二进制
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
+
+# 先安装依赖（利用 Docker 层缓存）
+COPY pyproject.toml uv.lock ./
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --locked --no-install-project --no-dev
+
+# 复制项目源码并安装
+COPY version version_configs version_mcp ./
+COPY trendradar/ ./trendradar/
+COPY mcp_server/ ./mcp_server/
+COPY web_admin/ ./web_admin/
+COPY config/ ./config/
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --locked --no-dev && \
+    useradd --system --home-dir /app --shell /usr/sbin/nologin trendradar && \
+    mkdir -p /app/config /app/data /app/output && \
+    chown -R root:trendradar /app && \
+    chmod -R u=rwX,go=rX /app && \
+    chown -R trendradar:trendradar /app/config /app/data /app/output
+
+ENV PATH="/app/.venv/bin:$PATH" \
+    PYTHONUNBUFFERED=1 \
+    TRENDRADAR_SUPERVISED=1 \
+    CONFIG_PATH=/app/config/config.yaml \
+    FREQUENCY_WORDS_PATH=/app/config/frequency_words.txt \
+    TZ=Asia/Shanghai \
+    WEB_PORT=8080
+
+USER trendradar
+EXPOSE 8080
+
+CMD ["sh", "-c", "python -m web_admin --settings-tls --host 0.0.0.0 --port ${WEB_PORT}"]

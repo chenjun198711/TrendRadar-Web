@@ -10,8 +10,10 @@
 from __future__ import annotations
 
 import argparse
+import os
 import signal
 import sys
+import threading
 from pathlib import Path
 
 from . import auth, redirect, store, tls
@@ -42,6 +44,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="按管理台保存的域名与证书设置启动 HTTPS",
     )
     parser.add_argument("--set-password", default="", help="设置管理员密码后退出")
+    parser.add_argument(
+        "--set-password-env",
+        action="store_true",
+        help="从环境变量 ADMIN_PASSWORD 读取并设置管理员密码后退出（避免出现在进程命令行）",
+    )
     parser.add_argument("--print-password", action="store_true", help=argparse.SUPPRESS)
     return parser
 
@@ -73,6 +80,13 @@ def main(argv: list | None = None) -> int:
         print(f"未找到配置文件：{store.CONFIG_FILE}", file=sys.stderr)
         print("请在项目根目录运行，或先复制 config/config.yaml 模板。", file=sys.stderr)
         return 1
+
+    if args.set_password_env:
+        env_pw = os.environ.get("ADMIN_PASSWORD", "").strip()
+        if not env_pw:
+            print("未设置环境变量 ADMIN_PASSWORD。", file=sys.stderr)
+            return 2
+        return _set_password(env_pw)
 
     if args.set_password:
         return _set_password(args.set_password)
@@ -139,7 +153,8 @@ def main(argv: list | None = None) -> int:
     def _shutdown(signum, frame):  # noqa: ARG001
         print("\n正在停止管理台...")
         app.scheduler.stop()
-        server.shutdown()
+        # BaseServer.shutdown() 不能在运行 serve_forever() 的主线程内直接调用，否则会死锁
+        threading.Thread(target=server.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGINT, _shutdown)
     try:

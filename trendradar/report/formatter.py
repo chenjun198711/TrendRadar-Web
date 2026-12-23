@@ -7,7 +7,7 @@
 
 from typing import Dict
 
-from trendradar.report.helpers import clean_title, html_escape, format_rank_display
+from trendradar.report.helpers import clean_title, html_escape, format_rank_display, safe_url
 
 
 def format_title_for_platform(
@@ -230,7 +230,7 @@ def format_title_for_platform(
             prefix = ""
 
         if link_url:
-            escaped_url = html_escape(link_url)
+            escaped_url = html_escape(safe_url(link_url))
             formatted_title = f'{prefix}<a href="{escaped_url}" target="_blank" class="news-link">{escaped_title}</a>'
         else:
             formatted_title = f'{prefix}<span class="no-link">{escaped_title}</span>'

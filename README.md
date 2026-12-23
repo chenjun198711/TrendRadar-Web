@@ -3,7 +3,7 @@
 > 在 [TrendRadar](https://github.com/sansan0/TrendRadar) 6.11.0 基础上增加的可视化管理后台：浏览器里完成配置、调度、通知、HTTPS 与多用户管理，适合长期自托管在 VPS 上。
 
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-v1.0.0-blue.svg)](https://github.com/chenjun198711/TrendRadar-Web/releases)
+[![Version](https://img.shields.io/badge/version-v1.0.1-blue.svg)](https://github.com/chenjun198711/TrendRadar-Web/releases)
 [![Python](https://img.shields.io/badge/python-3.12%2B-3776AB.svg)](https://www.python.org/)
 [![Upstream](https://img.shields.io/badge/upstream-TrendRadar%206.11.0-orange.svg)](https://github.com/sansan0/TrendRadar)
 
@@ -47,7 +47,7 @@
 ## 功能特性
 
 - **配置全覆盖**：115 个字段覆盖 `config.yaml` 的基础、调度、数据源、报告、筛选、展示、AI、通知、存储与高级配置，不需要再手写 YAML。
-- **多用户管理**：管理员可新增账号、删除账号、重置密码；账号权限一致，重置或删除后对应会话立即失效。
+- **多用户与角色权限**：管理员可新增账号、删除账号、重置密码，并可在「管理员（`admin`）」与「只读访客（`viewer`）」之间切换角色；重置或删除后对应会话立即失效。
 - **数据源管理**：热榜平台与 RSS 源支持增删、排序、启用与禁用，平台 ID 与期望域名均有校验。
 - **关键词可视化**：按词组管理，支持组别名、`@N` 条数上限、`+` 必须词、`!` 过滤词、`/正则/`、`=>` 显示别名与全局过滤词，保存前预览校验。
 - **通知渠道**：飞书、钉钉、企业微信、Telegram、邮件、ntfy、Bark、Slack、通用 Webhook，页面内置配置指南与测试发送。
@@ -152,11 +152,11 @@
 
 ### 用户与权限
 
-- 管理员可以在「用户管理」中新增账号、删除账号、重置密码。
+- 管理员可以在「用户管理」中新增账号、删除账号、重置密码与切换角色。
 - 用户名 3 到 32 位，可用字母、数字、下划线、点和短横线；密码至少 10 位。
-- 新账号拥有与管理员相同的权限，可修改配置、运行任务、管理账号。
-- 不能删除当前登录账号，系统至少保留一个账号。
-- 重置或删除账号后，该账号已登录的会话立即失效；服务重启后所有会话失效，需要重新登录。
+- 支持两种角色：**管理员（`admin`）**拥有全部配置、运行与账号管理权限；**只读访客（`viewer`）**仅可查看概览、脱敏配置、日志与报告，无法修改配置、触发任务或读取含明文密钥的原始文件。
+- 不能删除或降级当前登录账号，系统强制至少保留一个管理员账号。
+- 修改密码后其他设备上的旧会话立即失效；重置或删除账号后，该账号已登录的会话立即失效；服务重启后所有会话失效，需要重新登录。
 
 ### 域名与 HTTPS
 
@@ -170,11 +170,12 @@
 | 机制 | 说明 |
 | --- | --- |
 | 密码哈希 | PBKDF2-HMAC-SHA256，240000 次迭代，每个账号独立随机盐 |
-| 会话 | 内存会话，有效期 12 小时，Cookie 带 HttpOnly、SameSite=Lax，HTTPS 下加 Secure |
-| 登录限速 | 同一 IP 连续 5 次失败锁定 5 分钟 |
-| CSRF | 保存配置、修改密码、运行任务、用户管理等写操作需要 CSRF Token |
+| 会话 | 内存会话，绝对有效期 12 小时、空闲超时 2 小时，Cookie 带 HttpOnly、SameSite=Lax，HTTPS 下加 Secure |
+| 登录限速 | 同一 IP 连续 5 次失败锁定 5 分钟；同一用户名 15 分钟内累计 10 次失败锁定 15 分钟 |
+| CSRF | 保存配置、修改密码、运行任务、用户管理等写操作需要常量时间校验的 CSRF Token |
+| 报告隔离 | `/reports/*` 启用 `CSP sandbox` 隔离源并过滤非 `http(s)` 链接，防止第三方内容访问管理台会话 |
 | IP 白名单 | 支持单个 IP 与 CIDR 网段，保存时校验当前访问 IP，避免把自己锁在外面 |
-| 传输安全 | 可选 TLS 1.2+，HTTP 自动跳转 HTTPS |
+| 传输安全 | 可选 TLS 1.2+，启用 HTTPS 时下发 HSTS，HTTP 自动跳转 HTTPS |
 | 响应头 | 设置 `X-Content-Type-Options`、`X-Frame-Options`、`Referrer-Policy` 等安全头 |
 
 > 使用 Cloudflare 或反向代理时，管理台看到的对端地址是代理地址，IP 白名单应留空，访问控制放到代理侧完成。
@@ -256,7 +257,13 @@ ADMIN_PASSWORD='本地测试密码' python -m web_admin --port 8080
 
 ### 方式三：Docker
 
-项目保留原有 Docker 文件，可用于只运行采集与推送。注意：**官方镜像不包含 Web 管理台**，容器启动的是原有 Web 服务器与 supercronic。如需在容器中使用管理台，需要自行构建镜像并把 `web_admin/` 打入镜像，以 `python -m web_admin` 作为主进程。
+上游官方 Docker 镜像不包含 Web 管理台；仓库内提供了 `docker/Dockerfile.web` 与 `docker/docker-compose-web.yml` 用于构建和运行管理台容器：
+
+```bash
+docker compose -f docker/docker-compose-web.yml up -d --build
+```
+
+默认监听 `8080` 端口，并挂载 `config/`、`data/` 与 `output/` 目录持久化数据。
 
 ## 首次使用
 
@@ -303,10 +310,10 @@ ADMIN_PASSWORD='本地测试密码' python -m web_admin --port 8080
 | `data/users.json` | 多用户账号与密码哈希（PBKDF2，权限 600） |
 | `data/settings.json` | cron、运行模式、IP 白名单、域名与证书路径 |
 | `data/backups/` | 配置保存前自动备份，保留最近 60 份 |
-| `data/logs/` | 每次采集运行的日志 |
+| `data/logs/` | 每次采集运行的日志（默认保留 30 天，可在系统设置中调整） |
 | `output/` | SQLite 数据库与 HTML 报告 |
 
-页面保存 YAML 会重写整个文件，原有注释不会保留。需要保留注释版时，请在本地维护副本，页面只做临时调整。
+通过页面表单保存 `config.yaml` 时使用 `ruamel.yaml` 原地更新变更字段，保留原有注释与段落结构，并检测多人并发编辑冲突（409）。
 
 ## 自动化接口
 
@@ -321,7 +328,8 @@ ADMIN_PASSWORD='本地测试密码' python -m web_admin --port 8080
 | GET/PUT | `/api/keywords` | 读取 / 保存关键词 |
 | POST | `/api/keywords/preview` | 预览关键词解析结果 |
 | GET | `/api/users` | 账号列表 |
-| POST | `/api/users` | 新增账号 |
+| POST | `/api/users` | 新增账号（支持 `admin` / `viewer` 角色） |
+| POST | `/api/users/role` | 切换指定账号角色 |
 | POST | `/api/users/password` | 重置指定账号密码 |
 | POST | `/api/users/delete` | 删除账号 |
 | POST | `/api/run` | 立即运行一次 |
@@ -386,21 +394,20 @@ python -m unittest tests.test_web_admin tests.test_web_users -v
 
 **收不到通知？** 先在「推送通知」页发送测试通知；确认总开关、渠道字段与时间线调度。
 
-**保存后 YAML 注释没了？** 表单驱动配置会重写文件，属于预期行为，可从 `data/backups/` 恢复。
+**保存后 YAML 注释还在吗？** 已安装 `ruamel.yaml`（`uv sync` 默认包含）时，表单保存会保留原有注释与结构；每次保存前仍会自动备份到 `data/backups/`。
 
-**Docker 里没有管理台？** 官方镜像不包含 `web_admin/`，需要自建镜像。
+**Docker 里如何使用管理台？** 上游官方镜像不包含 `web_admin/`，请使用本仓库提供的 `docker/Dockerfile.web` 与 `docker/docker-compose-web.yml` 构建运行。
 
-**多个账号会互相影响吗？** 账号权限一致，任意账号都能修改配置和运行任务；删除或重置账号会让该账号已登录的会话失效。
+**多个账号会互相影响吗？** 管理员账号可修改配置和运行任务，并发保存配置时有版本冲突保护（409）；需要仅供查看的账号时可将其设为「只读访客（`viewer`）」。删除或重置账号会让该账号已登录的会话失效。
 
 **演示环境可以改配置吗？** 技术上可以，但请不要修改；演示数据可能随时重置，正式使用请自行部署。
 
 ## 已知限制
 
 - 会话保存在内存中，服务重启后需要重新登录。
-- 所有账号权限一致，暂不支持只读或分级角色。
-- 配置文件保存后会丢失注释与空行。
-- 报告与运行日志默认永久保留，需自行制定清理策略。
-- 暂未提供官方 Docker 管理台镜像，容器化需要自行构建。
+- 角色权限目前区分「管理员」与「只读访客」两级，暂不支持按模块细分的自定义权限。
+- 运行日志支持按天数自动清理，HTML 历史报告默认保留（可在「存储」配置中调整本地数据保留天数）。
+- 未发布预构建的 Docker Hub 管理台镜像，容器化需使用 `docker/Dockerfile.web` 本地构建。
 
 ## 许可证与致谢
 

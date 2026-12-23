@@ -69,7 +69,7 @@ class Runner:
             "cron_desc": self._describe_safely(settings.get("cron", "")),
         }
         try:
-            next_run = cron.next_run(settings.get("cron", ""), datetime.now())
+            next_run = cron.next_run(settings.get("cron", ""), store.now_local())
             payload["settings"]["next_run"] = (
                 next_run.strftime("%Y-%m-%d %H:%M") if next_run else None
             )
@@ -131,8 +131,7 @@ class Runner:
         )
         thread.start()
 
-        state = store.load_state()
-        state["last_run"] = {
+        record = {
             "kind": kind,
             "label": KINDS[kind]["label"],
             "started_at": self._started_display,
@@ -142,7 +141,15 @@ class Runner:
             "ok": None,
             "trigger": trigger,
         }
-        store.save_state(state)
+
+        def _mark_started(state: Dict[str, Any]) -> None:
+            # 子进程若已结束并写入了结果，不要用「进行中」覆盖它
+            last = state.get("last_run") or {}
+            if last.get("log") == log_path.name and last.get("finished_at"):
+                return
+            state["last_run"] = record
+
+        store.update_state(_mark_started)
         return {
             "ok": True,
             "pid": process.pid,
@@ -167,8 +174,7 @@ class Runner:
             if self._process is process:
                 self._process = None
             duration = int(time.time() - started_at)
-        state = store.load_state()
-        state["last_run"] = {
+        record = {
             "kind": kind,
             "label": KINDS[kind]["label"],
             "started_at": datetime.fromtimestamp(started_at).strftime(
@@ -181,7 +187,17 @@ class Runner:
             "ok": exit_code == 0,
             "trigger": trigger,
         }
-        store.save_state(state)
+
+        def _mark_finished(state: Dict[str, Any]) -> None:
+            state["last_run"] = record
+
+        store.update_state(_mark_finished)
+
+    def current_log(self) -> Optional[Path]:
+        with self._lock:
+            if self._process is not None and self._process.poll() is None:
+                return self._log_path
+        return None
 
     def stop(self) -> Dict[str, Any]:
         with self._lock:
@@ -269,7 +285,10 @@ def tail_file(path: Path, lines: int = 200, max_bytes: int = 512_000) -> str:
 
 
 class Scheduler:
-    """每 20 秒检查一次计划，命中时触发一次完整运行。"""
+    """每 20 秒检查一次计划，命中时触发一次完整运行。
+
+    时间按 config.yaml 的 app.timezone 计算；每天顺带清理过期运行日志。
+    """
 
     def __init__(self, runner: Runner) -> None:
         self.runner = runner
@@ -278,6 +297,7 @@ class Scheduler:
         self._last_fire: Optional[str] = None
         self._last_error = ""
         self._startup_done = False
+        self._last_cleanup: Optional[str] = None
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -310,6 +330,7 @@ class Scheduler:
                 self._write_state("error", str(exc))
 
     def _tick(self) -> None:
+        self._maybe_cleanup()
         settings = store.load_settings()
         if settings.get("run_mode") != "cron":
             return
@@ -321,7 +342,7 @@ class Scheduler:
         except cron.CronError as exc:
             self._last_error = f"cron 表达式无效: {exc}"
             return
-        now = datetime.now()
+        now = store.now_local()
         marker = now.strftime("%Y-%m-%d %H:%M")
         if not cron.matches(now, parsed):
             return
@@ -336,25 +357,36 @@ class Scheduler:
             "fire" if result.get("ok") else "error", result.get("error", "")
         )
 
+    def _maybe_cleanup(self) -> None:
+        today = datetime.now().strftime("%Y-%m-%d")
+        if self._last_cleanup == today:
+            return
+        self._last_cleanup = today
+        days = store.load_settings().get("log_retention_days", 30)
+        store.cleanup_logs(days, exclude=self.runner.current_log())
+
     def _write_state(self, event: str, message: Optional[str]) -> None:
-        state = store.load_state()
-        scheduler = state.get("scheduler") or {}
-        scheduler.update(
-            {
-                "last_event": event,
-                "last_message": message or "",
-                "last_check": _now(),
-                "next_run": self._next_run_text(),
-            }
-        )
-        state["scheduler"] = scheduler
-        store.save_state(state)
+        next_text = self._next_run_text()
+
+        def _mutate(state: Dict[str, Any]) -> None:
+            scheduler = state.get("scheduler") or {}
+            scheduler.update(
+                {
+                    "last_event": event,
+                    "last_message": message or "",
+                    "last_check": _now(),
+                    "next_run": next_text,
+                }
+            )
+            state["scheduler"] = scheduler
+
+        store.update_state(_mutate)
 
     @staticmethod
     def _next_run_text() -> Optional[str]:
         settings = store.load_settings()
         try:
-            nxt = cron.next_run(settings.get("cron", ""), datetime.now())
+            nxt = cron.next_run(settings.get("cron", ""), store.now_local())
             return nxt.strftime("%Y-%m-%d %H:%M") if nxt else None
         except cron.CronError:
             return None

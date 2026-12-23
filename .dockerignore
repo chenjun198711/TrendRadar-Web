@@ -4,6 +4,8 @@
 README.md
 
 output/
+data/
+.venv/
 
 __pycache__/
 *.pyc
@@ -31,5 +33,4 @@ _image/
 *.log
 .env.local
 .env.*.local
-version
 index.html

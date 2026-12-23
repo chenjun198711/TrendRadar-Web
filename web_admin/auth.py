@@ -17,8 +17,17 @@ from typing import Dict, List, Optional, Tuple
 
 PBKDF2_ITERATIONS = 240_000
 SESSION_TTL = 12 * 3600
+SESSION_IDLE_TTL = 2 * 3600
 MAX_FAILURES = 5
 LOCK_SECONDS = 300
+# 按用户名统计：防止攻击者轮换 IP 对同一账号暴力破解
+MAX_USER_FAILURES = 10
+USER_LOCK_SECONDS = 900
+FAILURE_WINDOW = 900
+
+ROLE_ADMIN = "admin"
+ROLE_VIEWER = "viewer"
+ROLES = (ROLE_ADMIN, ROLE_VIEWER)
 
 USERNAME_MIN = 3
 USERNAME_MAX = 32
@@ -57,38 +66,52 @@ class Session:
     created: float
     ip: str
     username: str = "admin"
+    last_seen: float = 0.0
 
 
 class SessionStore:
-    """内存会话表；服务重启后需要重新登录。"""
+    """内存会话表；服务重启后需要重新登录。
+
+    会话同时受绝对有效期（12 小时）和空闲超时（2 小时）限制。
+    """
 
     def __init__(self) -> None:
         self._sessions: Dict[str, Session] = {}
         self._lock = threading.Lock()
 
     def create(self, ip: str, username: str = "admin") -> Session:
+        now = time.time()
         session = Session(
             token=secrets.token_urlsafe(32),
             csrf=secrets.token_urlsafe(24),
-            created=time.time(),
+            created=now,
             ip=ip,
             username=username,
+            last_seen=now,
         )
         with self._lock:
             self._prune_locked()
             self._sessions[session.token] = session
         return session
 
+    @staticmethod
+    def _expired(session: Session, now: float) -> bool:
+        if now - session.created > SESSION_TTL:
+            return True
+        return now - (session.last_seen or session.created) > SESSION_IDLE_TTL
+
     def get(self, token: Optional[str]) -> Optional[Session]:
         if not token:
             return None
+        now = time.time()
         with self._lock:
             session = self._sessions.get(token)
             if not session:
                 return None
-            if time.time() - session.created > SESSION_TTL:
+            if self._expired(session, now):
                 self._sessions.pop(token, None)
                 return None
+            session.last_seen = now
             return session
 
     def delete(self, token: Optional[str]) -> None:
@@ -113,40 +136,81 @@ class SessionStore:
     def _prune_locked(self) -> None:
         now = time.time()
         for key, value in list(self._sessions.items()):
-            if now - value.created > SESSION_TTL:
+            if self._expired(value, now):
                 self._sessions.pop(key, None)
 
 
 class LoginLimiter:
-    """按 IP 记录登录失败次数，超过阈值后临时锁定。"""
+    """登录失败限速。
+
+    同时按来源 IP 和用户名计数：
+    - 同一 IP 连续失败 MAX_FAILURES 次，锁定该 IP LOCK_SECONDS 秒；
+    - 同一用户名在 FAILURE_WINDOW 内累计失败 MAX_USER_FAILURES 次，
+      锁定该用户名 USER_LOCK_SECONDS 秒（防止轮换 IP 暴力破解）。
+    过期记录会被定期清理，避免内存无限增长。
+    """
+
+    PRUNE_EVERY = 256
 
     def __init__(self) -> None:
-        self._state: Dict[str, Tuple[int, float]] = {}
+        # key -> [failures, first_failure_at, locked_until]
+        self._state: Dict[str, List[float]] = {}
         self._lock = threading.Lock()
+        self._ops = 0
 
-    def is_locked(self, ip: str) -> Tuple[bool, int]:
-        with self._lock:
-            failures, locked_at = self._state.get(ip, (0, 0.0))
-        if failures < MAX_FAILURES:
-            return False, 0
-        remain = int(LOCK_SECONDS - (time.time() - locked_at))
-        if remain <= 0:
-            with self._lock:
-                self._state.pop(ip, None)
-            return False, 0
-        return True, remain
+    @staticmethod
+    def _keys(ip: str, username: Optional[str]) -> List[Tuple[str, int, int]]:
+        keys = [(f"ip:{ip}", MAX_FAILURES, LOCK_SECONDS)]
+        name = (username or "").strip().lower()
+        if name:
+            keys.append((f"user:{name}", MAX_USER_FAILURES, USER_LOCK_SECONDS))
+        return keys
 
-    def record_failure(self, ip: str) -> None:
+    def is_locked(self, ip: str, username: Optional[str] = None) -> Tuple[bool, int]:
+        now = time.time()
+        remain = 0
         with self._lock:
-            failures, locked_at = self._state.get(ip, (0, 0.0))
-            failures += 1
-            if failures >= MAX_FAILURES:
-                locked_at = time.time()
-            self._state[ip] = (failures, locked_at)
+            for key, _limit, _lock_seconds in self._keys(ip, username):
+                entry = self._state.get(key)
+                if not entry:
+                    continue
+                locked_until = entry[2]
+                if locked_until > now:
+                    remain = max(remain, int(locked_until - now) + 1)
+                elif locked_until:
+                    self._state.pop(key, None)
+        return (remain > 0), remain
 
-    def record_success(self, ip: str) -> None:
+    def record_failure(self, ip: str, username: Optional[str] = None) -> None:
+        now = time.time()
         with self._lock:
-            self._state.pop(ip, None)
+            for key, limit, lock_seconds in self._keys(ip, username):
+                entry = self._state.get(key)
+                if not entry or now - entry[1] > FAILURE_WINDOW:
+                    entry = [0, now, 0.0]
+                entry[0] += 1
+                if entry[0] >= limit:
+                    entry[2] = now + lock_seconds
+                self._state[key] = entry
+            self._ops += 1
+            if self._ops % self.PRUNE_EVERY == 0:
+                self._prune_locked(now)
+
+    def record_success(self, ip: str, username: Optional[str] = None) -> None:
+        with self._lock:
+            for key, _limit, _lock_seconds in self._keys(ip, username):
+                self._state.pop(key, None)
+
+    def _prune_locked(self, now: float) -> None:
+        for key, entry in list(self._state.items()):
+            if entry[2] and entry[2] > now:
+                continue
+            if now - entry[1] > FAILURE_WINDOW:
+                self._state.pop(key, None)
+
+    def size(self) -> int:
+        with self._lock:
+            return len(self._state)
 
 
 def load_credentials(path: Path) -> Optional[Dict[str, object]]:
@@ -221,10 +285,12 @@ class UserStore:
                 password = item.get("password")
                 if not username or not isinstance(password, dict):
                     continue
+                role = str(item.get("role") or ROLE_ADMIN)
                 users.append(
                     {
                         "username": username,
                         "password": password,
+                        "role": role if role in ROLES else ROLE_ADMIN,
                         "created_at": str(item.get("created_at") or ""),
                         "updated_at": str(item.get("updated_at") or ""),
                     }
@@ -237,6 +303,7 @@ class UserStore:
                     {
                         "username": str(legacy.get("username") or "admin"),
                         "password": legacy.get("password"),
+                        "role": ROLE_ADMIN,
                         "created_at": str(legacy.get("created_at") or ""),
                         "updated_at": str(legacy.get("updated_at") or ""),
                     }
@@ -279,11 +346,24 @@ class UserStore:
             return [
                 {
                     "username": str(item.get("username") or ""),
+                    "role": str(item.get("role") or ROLE_ADMIN),
                     "created_at": str(item.get("created_at") or ""),
                     "updated_at": str(item.get("updated_at") or ""),
                 }
                 for item in users
             ]
+
+    def get_role(self, username: str) -> Optional[str]:
+        with self._lock:
+            user = self._find(username)
+            if not user:
+                return None
+            return str(user.get("role") or ROLE_ADMIN)
+
+    def _admin_count_locked(self) -> int:
+        return sum(
+            1 for item in self._users if (item.get("role") or ROLE_ADMIN) == ROLE_ADMIN
+        )
 
     def verify(self, username: str, password: str) -> bool:
         with self._lock:
@@ -293,12 +373,16 @@ class UserStore:
 
     # -- 变更 ---------------------------------------------------------------
 
-    def add(self, username: str, password: str) -> Tuple[bool, str]:
+    def add(
+        self, username: str, password: str, role: str = ROLE_ADMIN
+    ) -> Tuple[bool, str]:
         valid, message = validate_username(username)
         if not valid:
             return False, message
         if len(password) < PASSWORD_MIN:
             return False, f"密码至少 {PASSWORD_MIN} 位"
+        if role not in ROLES:
+            return False, "角色取值不合法"
         with self._lock:
             if self._find(username):
                 return False, "用户名已存在"
@@ -307,10 +391,30 @@ class UserStore:
                 {
                     "username": username.strip(),
                     "password": hash_password(password),
+                    "role": role,
                     "created_at": now,
                     "updated_at": now,
                 }
             )
+            self._save()
+        return True, ""
+
+    def set_role(self, username: str, role: str) -> Tuple[bool, str]:
+        if role not in ROLES:
+            return False, "角色取值不合法"
+        with self._lock:
+            user = self._find(username)
+            if not user:
+                return False, "用户不存在"
+            current = user.get("role") or ROLE_ADMIN
+            if (
+                current == ROLE_ADMIN
+                and role != ROLE_ADMIN
+                and self._admin_count_locked() <= 1
+            ):
+                return False, "至少保留一个管理员账号"
+            user["role"] = role
+            user["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
             self._save()
         return True, ""
 
@@ -333,6 +437,10 @@ class UserStore:
                 return False, "用户不存在"
             if len(self._users) <= 1:
                 return False, "至少保留一个账号"
+            if (
+                user.get("role") or ROLE_ADMIN
+            ) == ROLE_ADMIN and self._admin_count_locked() <= 1:
+                return False, "至少保留一个管理员账号"
             self._users.remove(user)
             self._save()
         return True, ""
